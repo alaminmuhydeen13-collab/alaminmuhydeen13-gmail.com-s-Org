@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +32,7 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "LumenVM"
 private const val STOP_TIMEOUT_MS = 5000L
+private const val STREAM_UI_THROTTLE_MS = 28L
 
 sealed interface DataState<out T> {
     data object Loading : DataState<Nothing>
@@ -71,7 +74,6 @@ class LumenViewModel(
     private val _activeConversationId = MutableStateFlow<String?>(null)
     private var activeGenerationJob: Job? = null
 
-    // Real-time list of all user conversations with two-tier CancellationException unwrapping
     val conversationsState: StateFlow<DataState<List<Conversation>>> =
         conversationRepository.observeConversations(currentUserId)
             .map<List<Conversation>, DataState<List<Conversation>>> { DataState.Success(it) }
@@ -90,7 +92,6 @@ class LumenViewModel(
                 initialValue = DataState.Loading,
             )
 
-    // Real-time messages for the selected conversation
     val messagesState: StateFlow<DataState<List<ChatMessage>>> =
         _activeConversationId
             .flatMapLatest { convId ->
@@ -198,16 +199,19 @@ class LumenViewModel(
         val promptText = if (trimmed.isNotEmpty()) trimmed else "Describe and analyze this image."
         val mode = overrideMode ?: currentState.selectedMode
         val existingConvId = _activeConversationId.value
+        val isNewConversation = existingConvId == null
+        val convId = existingConvId ?: conversationRepository.allocateConversationId(currentUserId)
         val historySnapshot = (messagesState.value as? DataState.Success)?.data.orEmpty()
-        val isFirstTurn = existingConvId == null || historySnapshot.isEmpty()
+        val isFirstTurn = isNewConversation || historySnapshot.isEmpty()
 
-        // Optimistically display pending prompt & clear composer attachment
+        // Immediately show the user's message and start streaming with ZERO Firestore wait
         _uiState.update {
             it.copy(
+                activeConversationId = convId,
                 selectedMode = mode,
                 pendingImage = null,
-                pendingUserPrompt = if (existingConvId == null) promptText else null,
-                pendingUserAttachmentLabel = if (existingConvId == null) attached?.label else null,
+                pendingUserPrompt = promptText,
+                pendingUserAttachmentLabel = attached?.label,
                 isWaitingFirstToken = true,
                 isStreaming = false,
                 streamingText = "",
@@ -218,60 +222,71 @@ class LumenViewModel(
 
         activeGenerationJob = viewModelScope.launch {
             try {
-                // 1. Ensure a persisted conversation exists
-                val convId = existingConvId ?: run {
-                    val tempTitle = promptText.replace(Regex("\\s+"), " ").take(56)
-                    val created = conversationRepository.createConversation(
-                        userId = currentUserId,
-                        title = tempTitle,
-                        preview = promptText,
-                        mode = mode,
-                    )
-                    created.getOrElse { err ->
-                        throw err
+                // 1. Persist conversation + user message IN PARALLEL (single atomic batch for new chats)
+                val persistUserJob = async {
+                    val result = if (isNewConversation) {
+                        val quickTitle = promptText.replace(Regex("\\s+"), " ").take(56)
+                        conversationRepository.createConversationWithFirstMessage(
+                            userId = currentUserId,
+                            conversationId = convId,
+                            title = quickTitle,
+                            content = promptText,
+                            mode = mode,
+                            attachmentLabel = attached?.label,
+                        )
+                    } else {
+                        conversationRepository.appendMessage(
+                            userId = currentUserId,
+                            conversationId = convId,
+                            role = MessageRole.USER,
+                            content = promptText,
+                            mode = mode,
+                            attachmentLabel = attached?.label,
+                            updateMode = true,
+                        )
                     }
-                }
-                _activeConversationId.value = convId
-                _uiState.update {
-                    it.copy(
-                        activeConversationId = convId,
-                        pendingUserPrompt = null,
-                        pendingUserAttachmentLabel = null,
-                    )
-                }
-
-                // 2. Persist user message
-                val userMsgResult = conversationRepository.appendMessage(
-                    userId = currentUserId,
-                    conversationId = convId,
-                    role = MessageRole.USER,
-                    content = promptText,
-                    mode = mode,
-                    attachmentLabel = attached?.label,
-                    updateMode = true,
-                )
-                userMsgResult.onFailure { err ->
-                    Log.w(TAG, "Failed to persist user message", err)
+                    result.onFailure { err ->
+                        Log.w(TAG, "Failed to persist user prompt", err)
+                    }
+                    if (result.isSuccess) {
+                        _activeConversationId.value = convId
+                        _uiState.update {
+                            it.copy(
+                                pendingUserPrompt = null,
+                                pendingUserAttachmentLabel = null,
+                            )
+                        }
+                    }
+                    result.isSuccess
                 }
 
-                // 3. Stream answer from Gemini via Firebase AI Logic (with automatic failover)
+                // 2. Dispatch Gemini streaming IMMEDIATELY at t = 0 ms with first-token flush + smooth coalescing
+                var lastEmitMs = 0L
+                var emittedFirst = false
                 val fullAnswer = aiRepository.streamAnswer(
                     history = historySnapshot,
                     userPrompt = promptText,
                     attachedImage = attached?.bitmap,
                     mode = mode,
                     onChunk = { accumulated ->
-                        _uiState.update {
-                            it.copy(
-                                isWaitingFirstToken = false,
-                                isStreaming = true,
-                                streamingText = accumulated,
-                            )
+                        val now = SystemClock.elapsedRealtime()
+                        if (!emittedFirst || now - lastEmitMs >= STREAM_UI_THROTTLE_MS) {
+                            emittedFirst = true
+                            lastEmitMs = now
+                            _uiState.update {
+                                it.copy(
+                                    isWaitingFirstToken = false,
+                                    isStreaming = true,
+                                    streamingText = accumulated,
+                                )
+                            }
                         }
                     },
                 )
 
+                // Ensure final accumulated text is displayed immediately before Firestore commit finishes
                 if (fullAnswer.isBlank()) {
+                    persistUserJob.await()
                     _uiState.update {
                         it.copy(
                             isWaitingFirstToken = false,
@@ -284,15 +299,29 @@ class LumenViewModel(
                     return@launch
                 }
 
-                // 4. Persist assistant reply immediately so UI switches smoothly from stream to stored doc
-                val savedMsgId = conversationRepository.appendMessage(
-                    userId = currentUserId,
-                    conversationId = convId,
-                    role = MessageRole.ASSISTANT,
-                    content = fullAnswer,
-                    mode = mode,
-                ).getOrNull()
+                _uiState.update {
+                    it.copy(
+                        isWaitingFirstToken = false,
+                        isStreaming = true,
+                        streamingText = fullAnswer,
+                    )
+                }
 
+                // 3. Ensure user doc exists before writing assistant reply
+                val userSaved = persistUserJob.await()
+                val savedMsgId = if (userSaved) {
+                    conversationRepository.appendMessage(
+                        userId = currentUserId,
+                        conversationId = convId,
+                        role = MessageRole.ASSISTANT,
+                        content = fullAnswer,
+                        mode = mode,
+                    ).getOrNull()
+                } else {
+                    null
+                }
+
+                // Release composer immediately so the user can ask follow-ups right away
                 _uiState.update {
                     it.copy(
                         isWaitingFirstToken = false,
@@ -301,25 +330,29 @@ class LumenViewModel(
                     )
                 }
 
-                // 5. Generate smart session title + follow-up suggestion chips in the background
-                val metadata = aiRepository.generateMetadata(
-                    userPrompt = promptText,
-                    assistantAnswer = fullAnswer,
-                    needTitle = isFirstTurn,
-                )
-                if (metadata.title != null && isFirstTurn) {
-                    conversationRepository.renameConversation(currentUserId, convId, metadata.title)
-                }
-                if (savedMsgId != null && metadata.followUps.isNotEmpty()) {
-                    conversationRepository.updateMessageFollowUps(
-                        userId = currentUserId,
-                        conversationId = convId,
-                        messageId = savedMsgId,
-                        followUps = metadata.followUps,
-                    )
+                // 4. Generate refined title & follow-up chips asynchronously without blocking the user
+                if (userSaved) {
+                    viewModelScope.launch {
+                        val metadata = aiRepository.generateMetadata(
+                            userPrompt = promptText,
+                            assistantAnswer = fullAnswer,
+                            needTitle = isFirstTurn,
+                        )
+                        if (metadata.title != null && isFirstTurn) {
+                            conversationRepository.renameConversation(currentUserId, convId, metadata.title)
+                        }
+                        if (savedMsgId != null && metadata.followUps.isNotEmpty()) {
+                            conversationRepository.updateMessageFollowUps(
+                                userId = currentUserId,
+                                conversationId = convId,
+                                messageId = savedMsgId,
+                                followUps = metadata.followUps,
+                            )
+                        }
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI search timed out after failover", e)
+                Log.e(TAG, "AI search timed out", e)
                 _uiState.update {
                     it.copy(
                         isWaitingFirstToken = false,
@@ -372,41 +405,67 @@ class LumenViewModel(
 
         activeGenerationJob = viewModelScope.launch {
             try {
+                var lastEmitMs = 0L
+                var emittedFirst = false
                 val updatedAnswer = aiRepository.streamAnswer(
                     history = priorHistory,
                     userPrompt = precedingUser.content,
                     attachedImage = null,
                     mode = mode,
                     onChunk = { accumulated ->
-                        _uiState.update {
-                            it.copy(
-                                isWaitingFirstToken = false,
-                                isStreaming = true,
-                                streamingText = accumulated,
-                            )
+                        val now = SystemClock.elapsedRealtime()
+                        if (!emittedFirst || now - lastEmitMs >= STREAM_UI_THROTTLE_MS) {
+                            emittedFirst = true
+                            lastEmitMs = now
+                            _uiState.update {
+                                it.copy(
+                                    isWaitingFirstToken = false,
+                                    isStreaming = true,
+                                    streamingText = accumulated,
+                                )
+                            }
                         }
                     },
                 )
                 if (updatedAnswer.isNotBlank()) {
-                    val metadata = aiRepository.generateMetadata(
-                        userPrompt = precedingUser.content,
-                        assistantAnswer = updatedAnswer,
-                        needTitle = false,
-                    )
                     conversationRepository.updateMessageContent(
                         userId = currentUserId,
                         conversationId = convId,
                         messageId = lastAssistant.id,
                         content = updatedAnswer,
-                        followUps = metadata.followUps,
+                        followUps = emptyList(),
                     )
-                }
-                _uiState.update {
-                    it.copy(
-                        isWaitingFirstToken = false,
-                        isStreaming = false,
-                        streamingText = "",
-                    )
+                    _uiState.update {
+                        it.copy(
+                            isWaitingFirstToken = false,
+                            isStreaming = false,
+                            streamingText = "",
+                        )
+                    }
+                    // Refresh follow-ups asynchronously in background
+                    viewModelScope.launch {
+                        val metadata = aiRepository.generateMetadata(
+                            userPrompt = precedingUser.content,
+                            assistantAnswer = updatedAnswer,
+                            needTitle = false,
+                        )
+                        if (metadata.followUps.isNotEmpty()) {
+                            conversationRepository.updateMessageFollowUps(
+                                userId = currentUserId,
+                                conversationId = convId,
+                                messageId = lastAssistant.id,
+                                followUps = metadata.followUps,
+                            )
+                        }
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isWaitingFirstToken = false,
+                            isStreaming = false,
+                            streamingText = "",
+                        )
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Regenerate timed out", e)
@@ -460,7 +519,7 @@ class LumenViewModel(
     }
 
     fun deleteConversation(conversationId: String) {
-        val wasActive = conversationId == _activeConversationId.value
+        val wasActive = conversationId == _activeConversationId.value || conversationId == _uiState.value.activeConversationId
         if (wasActive) {
             stopStreaming()
             _activeConversationId.value = null

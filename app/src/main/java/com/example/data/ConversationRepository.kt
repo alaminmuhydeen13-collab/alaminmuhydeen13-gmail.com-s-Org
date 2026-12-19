@@ -93,6 +93,67 @@ class ConversationRepository(private val db: FirebaseFirestore) {
         )
     }
 
+    fun allocateConversationId(userId: String): String =
+        conversationsCol(userId).document().id
+
+    suspend fun createConversationWithFirstMessage(
+        userId: String,
+        conversationId: String,
+        title: String,
+        content: String,
+        mode: SearchMode,
+        attachmentLabel: String? = null,
+    ): Result<String> {
+        val convRef = conversationsCol(userId).document(conversationId)
+        val msgRef = messagesCol(userId, conversationId).document()
+        return try {
+            val uid = requireAuthorizedUser(userId)
+            val safeTitle = sanitizeTitle(title)
+            val safeContent = content.trim().ifEmpty { "…" }.take(MAX_CONTENT_LEN)
+            val safePreview = safeContent
+                .replace(Regex("[#*`_>\\n]+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(MAX_PREVIEW_LEN)
+            val safeAttachment = attachmentLabel?.trim()?.take(MAX_ATTACHMENT_LABEL_LEN)?.ifEmpty { null }
+
+            val convPayload = mapOf(
+                "userId" to uid,
+                "title" to safeTitle,
+                "lastMessagePreview" to safePreview,
+                "searchMode" to mode.name,
+                "messageCount" to 1L,
+                "pinned" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            val msgPayload = buildMap<String, Any> {
+                put("userId", uid)
+                put("conversationId", conversationId)
+                put("role", MessageRole.USER.name)
+                put("content", safeContent)
+                put("mode", mode.name)
+                put("followUps", emptyList<String>())
+                if (safeAttachment != null) {
+                    put("attachmentLabel", safeAttachment)
+                }
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+
+            val batch = db.batch()
+            batch.set(convRef, convPayload)
+            batch.set(msgRef, msgPayload)
+            batch.commit().await()
+            Result.success(msgRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, convRef.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun createConversation(
         userId: String,
         title: String,

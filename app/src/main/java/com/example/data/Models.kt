@@ -7,9 +7,9 @@ import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
 enum class SearchMode(val label: String, val subtitle: String) {
-    QUICK("Quick", "Crisp, direct answers"),
-    SEARCH("Search", "Structured synthesis"),
-    DEEP("Deep", "Thorough multi-angle analysis");
+    QUICK("Quick", "Instant direct answers"),
+    SEARCH("Search", "Fast structured synthesis"),
+    DEEP("Deep", "In-depth reasoning");
 
     companion object {
         fun fromRaw(raw: String?): SearchMode =

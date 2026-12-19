@@ -22,10 +22,11 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "AiSearchRepo"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val FAST_MODEL = "gemini-3.5-flash-lite"
+private const val DEEP_MODEL = "gemini-4-hydrogen"
+private const val FAST_TIMEOUT_MS = 30_000L
+private const val DEEP_PRIMARY_TIMEOUT_MS = 16_000L
+private const val DEEP_FALLBACK_TIMEOUT_MS = 30_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -44,18 +45,15 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 private fun systemPromptFor(mode: SearchMode): Content = content {
     val instruction = when (mode) {
         SearchMode.QUICK -> """
-            You are Lumen, a crisp AI search assistant.
-            Answer directly in 2-5 tight sentences or a short bullet list.
-            Lead immediately with the answer. Skip preamble and filler.
-            Use clean Markdown only where it improves scannability.
+            You are Lumen, an ultra-fast AI search assistant.
+            Lead immediately with the direct answer in 2-4 crisp sentences or short bullets.
+            No preamble, no filler.
         """.trimIndent()
 
         SearchMode.SEARCH -> """
-            You are Lumen, a thoughtful editorial AI search assistant.
-            Structure answers cleanly: lead with a direct 1-2 sentence synthesis,
-            then organize key facts with clear headings, concise bullets, or short code blocks.
-            Never fabricate URLs or pretend to have browsed live web pages if you have not.
-            Maintain an intelligent, calm, accurate tone.
+            You are Lumen, a fast, clear AI search assistant.
+            Start with a 1-2 sentence direct answer, then organize key points with clean headings, concise bullets, tables, or short syntax-highlighted code blocks when helpful.
+            Never fabricate URLs. Keep responses tight, accurate, and easy to scan.
         """.trimIndent()
 
         SearchMode.DEEP -> """
@@ -63,7 +61,7 @@ private fun systemPromptFor(mode: SearchMode): Content = content {
             Provide a thorough, well-structured multi-angle analysis covering:
             - Executive summary
             - Core mechanisms or principles
-            - Trade-offs, nuances, or comparisons (use bullet lists or structured comparisons)
+            - Trade-offs, nuances, or comparisons
             - Practical takeaways or next steps
             Never fabricate URLs. Keep prose crisp and authoritative.
         """.trimIndent()
@@ -77,39 +75,49 @@ class AiSearchRepository {
         modelName: String,
         level: ThinkingLevel,
         mode: SearchMode,
+        maxTokens: Int? = null,
     ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         systemInstruction = systemPromptFor(mode),
         generationConfig = generationConfig {
+            if (maxTokens != null) {
+                maxOutputTokens = maxTokens
+            }
             thinkingConfig = thinkingConfig {
                 thinkingLevel = level
             }
         },
     )
 
-    // Lazy models keyed by SearchMode so primary/fallback mirror identical system instructions
-    private val quickPrimary by lazy { buildSearchModel(PRIMARY_MODEL, ThinkingLevel.LOW, SearchMode.QUICK) }
-    private val quickFallback by lazy { buildSearchModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, SearchMode.QUICK) }
+    // QUICK and SEARCH use gemini-3.5-flash-lite (MINIMAL thinking) for near-instant TTFT.
+    private val quickFastModel by lazy {
+        buildSearchModel(FAST_MODEL, ThinkingLevel.MINIMAL, SearchMode.QUICK)
+    }
+    private val searchFastModel by lazy {
+        buildSearchModel(FAST_MODEL, ThinkingLevel.MINIMAL, SearchMode.SEARCH)
+    }
 
-    private val searchPrimary by lazy { buildSearchModel(PRIMARY_MODEL, ThinkingLevel.LOW, SearchMode.SEARCH) }
-    private val searchFallback by lazy { buildSearchModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, SearchMode.SEARCH) }
-
-    private val deepPrimary by lazy { buildSearchModel(PRIMARY_MODEL, ThinkingLevel.LOW, SearchMode.DEEP) }
-    private val deepFallback by lazy { buildSearchModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, SearchMode.DEEP) }
+    // DEEP uses gemini-4-hydrogen (LOW thinking) with fast failover to gemini-3.5-flash-lite.
+    private val deepPrimaryModel by lazy {
+        buildSearchModel(DEEP_MODEL, ThinkingLevel.LOW, SearchMode.DEEP)
+    }
+    private val deepFallbackModel by lazy {
+        buildSearchModel(FAST_MODEL, ThinkingLevel.MINIMAL, SearchMode.DEEP)
+    }
 
     private val followUpSchema = Schema.obj(
         properties = mapOf(
-            "title" to Schema.string(description = "A concise 3 to 6 word conversation title without quotes"),
+            "title" to Schema.string(description = "A concise 3 to 6 word title without quotes"),
             "followUps" to Schema.array(
-                items = Schema.string(description = "Short natural follow-up search question under 12 words"),
-                description = "Exactly 3 helpful follow-up search questions",
+                items = Schema.string(description = "Short natural follow-up question under 10 words"),
+                description = "Exactly 3 helpful follow-up questions",
             ),
         ),
     )
 
     private val metadataModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
+            modelName = FAST_MODEL,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = followUpSchema
@@ -136,31 +144,23 @@ class AiSearchRepository {
         return false
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
+    private suspend fun <T> runDeepWithFallback(
         block: suspend (GenerativeModel) -> T,
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(DEEP_PRIMARY_TIMEOUT_MS) { block(deepPrimaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Deep primary model timed out after ${DEEP_PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient failure; falling back", e)
+            Log.w(TAG, "Deep primary model hit transient failure; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
-    }
-
-    private fun modelsFor(mode: SearchMode): Pair<GenerativeModel, GenerativeModel> = when (mode) {
-        SearchMode.QUICK -> quickPrimary to quickFallback
-        SearchMode.SEARCH -> searchPrimary to searchFallback
-        SearchMode.DEEP -> deepPrimary to deepFallback
+        return withTimeout(DEEP_FALLBACK_TIMEOUT_MS) { block(deepFallbackModel) }
     }
 
     suspend fun streamAnswer(
@@ -170,8 +170,12 @@ class AiSearchRepository {
         mode: SearchMode,
         onChunk: (String) -> Unit,
     ): String {
-        val (primary, fallback) = modelsFor(mode)
-        val chatHistory = history.takeLast(14).map { msg ->
+        val historyLimit = when (mode) {
+            SearchMode.QUICK -> 4
+            SearchMode.SEARCH -> 8
+            SearchMode.DEEP -> 10
+        }
+        val chatHistory = history.takeLast(historyLimit).map { msg ->
             val roleName = if (msg.roleEnum == MessageRole.USER) "user" else "model"
             content(role = roleName) { text(msg.content) }
         }
@@ -183,10 +187,14 @@ class AiSearchRepository {
             text(userPrompt)
         }
 
-        return runWithFallback(primary, fallback) { model ->
-            val chat = model.startChat(history = chatHistory)
+        val streamBlock: suspend (GenerativeModel) -> String = { model ->
             val accumulated = StringBuilder()
-            chat.sendMessageStream(messageContent).collect { chunk ->
+            val flow = if (chatHistory.isEmpty()) {
+                model.generateContentStream(messageContent)
+            } else {
+                model.startChat(history = chatHistory).sendMessageStream(messageContent)
+            }
+            flow.collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
@@ -194,6 +202,12 @@ class AiSearchRepository {
                 }
             }
             accumulated.toString()
+        }
+
+        return when (mode) {
+            SearchMode.QUICK -> withTimeout(FAST_TIMEOUT_MS) { streamBlock(quickFastModel) }
+            SearchMode.SEARCH -> withTimeout(FAST_TIMEOUT_MS) { streamBlock(searchFastModel) }
+            SearchMode.DEEP -> runDeepWithFallback(streamBlock)
         }
     }
 
@@ -209,14 +223,12 @@ class AiSearchRepository {
     ): SearchMetadata {
         return try {
             val prompt = """
-                Based on this AI search exchange, return a concise 3-6 word session title
-                and 3 brief, high-value follow-up questions the user would naturally ask next.
-
-                User question: ${userPrompt.take(500)}
-                Assistant answer: ${assistantAnswer.take(1200)}
+                Return a concise 3-6 word title and 3 brief follow-up questions.
+                Q: ${userPrompt.take(300)}
+                A: ${assistantAnswer.take(700)}
             """.trimIndent()
 
-            val jsonText = withTimeout(15_000L) {
+            val jsonText = withTimeout(10_000L) {
                 val buffer = StringBuilder()
                 metadataModel.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
