@@ -1,0 +1,105 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user's AI search chat session displayed in the history sidebar.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID of the authenticated owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short descriptive session title (1-120 chars)."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Preview snippet of the latest message (0-240 chars)."
+        },
+        "searchMode": {
+          "type": "string",
+          "enum": ["SEARCH", "DEEP", "QUICK"],
+          "description": "Active AI search mode for this conversation."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Total number of messages stored in the session."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the conversation is pinned to the top of the sidebar."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every mutation via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "lastMessagePreview", "searchMode", "messageCount", "pinned", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "An individual user prompt or AI assistant response within a conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID of the authenticated owner."
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation document ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER", "ASSISTANT"],
+          "description": "Author role of the message."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text content (1-40000 chars)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["SEARCH", "DEEP", "QUICK"],
+          "description": "Search mode used when generating or sending this message."
+        },
+        "followUps": {
+          "type": "array",
+          "description": "Up to 5 suggested follow-up questions generated with the answer."
+        },
+        "attachmentLabel": {
+          "type": "string",
+          "description": "Optional short label for an attached image query (<= 160 chars)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on mutation via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "conversationId", "role", "content", "mode", "followUps", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Per-user AI search conversation sessions."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user's conversation session."
+    }
+  }
+}
